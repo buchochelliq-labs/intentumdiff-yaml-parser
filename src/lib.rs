@@ -78,6 +78,9 @@ const SEMANTIC_TYPES: &[&str] = &[
     "anchor",
 ];
 
+/// Scalars kept as one leaf with their whole source text, escapes included.
+const WHOLE_TEXT_SCALARS: &[&str] = &["double_quote_scalar", "single_quote_scalar"];
+
 fn is_semantic(node_type: &str) -> bool {
     SEMANTIC_TYPES.contains(&node_type)
 }
@@ -269,9 +272,16 @@ fn convert(
 /// change. A node whose only named children were comments is an empty
 /// container, not a leaf, so its (comment-bearing) source text is not kept.
 fn node_to_cst(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
-    let named: Vec<tree_sitter::Node<'_>> = (0..node.named_child_count())
-        .filter_map(|i| node.named_child(i))
-        .collect();
+    // A quoted scalar is one value. Its only named children are escape
+    // sequences, which would otherwise make it a container whose first leaf
+    // (the escape alone) labels it and whose text never reaches the hash (#8).
+    let named: Vec<tree_sitter::Node<'_>> = if WHOLE_TEXT_SCALARS.contains(&node.kind()) {
+        Vec::new()
+    } else {
+        (0..node.named_child_count())
+            .filter_map(|i| node.named_child(i))
+            .collect()
+    };
     let had_named_children = !named.is_empty();
     let children: Vec<CstNode> = named
         .into_iter()
@@ -447,6 +457,50 @@ mod tests {
         let tree: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
         assert!(tree.get("error").is_none(), "{tree}");
         tree["structural_hash"].as_str().unwrap().to_string()
+    }
+
+    /// The label of the scalar node at the end of `value` in `source`.
+    fn value_scalar(source: &str) -> (String, String) {
+        let tree: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
+        assert!(tree.get("error").is_none(), "{tree}");
+        fn last_scalar(node: &serde_json::Value) -> Option<&serde_json::Value> {
+            let kids = node["children"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            kids.iter().rev().find_map(last_scalar).or_else(|| {
+                node["node_type"]
+                    .as_str()
+                    .filter(|t| t.ends_with("quote_scalar"))
+                    .map(|_| node)
+            })
+        }
+        let scalar = last_scalar(&tree).expect("a quoted scalar");
+        (
+            scalar["label"].as_str().unwrap().to_string(),
+            tree["structural_hash"].as_str().unwrap().to_string(),
+        )
+    }
+
+    #[test]
+    fn quoted_scalars_with_escapes_keep_their_whole_text() {
+        // #8: the escape used to become the whole label, so the text around it was lost.
+        for (source, label) in [
+            ("k: \"a\\nb\"\n", "a\\nb"),
+            ("k: \"a\\/b\"\n", "a\\/b"),
+            ("k: \"\\tlead and trail\\t\"\n", "\\tlead and trail\\t"),
+            ("k: 'it''s'\n", "it''s"),
+        ] {
+            assert_eq!(value_scalar(source).0, label, "{source:?}");
+        }
+        let (_, old) = value_scalar("k: \"a\\nb\"\n");
+        let (_, new) = value_scalar("k: \"c\\nd\"\n");
+        assert_ne!(old, new, "an edit around an escape must change the hash");
+        let (_, same) = value_scalar("k: \"a\\nb\"\n");
+        assert_eq!(old, same);
+        let (_, old) = value_scalar("k: 'it''s'\n");
+        let (_, new) = value_scalar("k: 'it''z'\n");
+        assert_ne!(old, new);
     }
 
     #[test]
