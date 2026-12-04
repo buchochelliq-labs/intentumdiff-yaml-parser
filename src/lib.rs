@@ -78,8 +78,143 @@ const SEMANTIC_TYPES: &[&str] = &[
     "anchor",
 ];
 
-/// Scalars kept as one leaf with their whole source text, escapes included.
+/// Quoted scalars, kept as one leaf whose text is the scalar's value (see `quoted_value`).
 const WHOLE_TEXT_SCALARS: &[&str] = &["double_quote_scalar", "single_quote_scalar"];
+
+/// The value of a quoted scalar per YAML 1.2 (7.3.1, 7.3.2, 6.5), re-wrapped in its quote
+/// character so `strip_quotes` yields exactly the value.
+///
+/// Spellings of one value compare equal: escapes are decoded (`"\t"` is a tab) and line
+/// breaks are folded (a single break between non-blank lines is a space, each further blank
+/// line a newline, whitespace around a break is dropped, and an escaped break joins the lines).
+/// `"1 trailing\t\n    tab"` and `"1 trailing\t tab"` are both `1 trailing<TAB> tab`.
+fn quoted_value(raw: &str) -> String {
+    let quote = raw.chars().next().unwrap_or('"');
+    let double = quote == '"';
+    let inner = raw
+        .strip_prefix(quote)
+        .and_then(|rest| rest.strip_suffix(quote))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(inner.len() + 2);
+    out.push(quote);
+    let mut pending_space = String::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => pending_space.push(c),
+            '\r' | '\n' => {
+                // Trailing whitespace before a break is not content.
+                pending_space.clear();
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                let mut breaks = 1;
+                loop {
+                    while matches!(chars.peek(), Some(' ' | '\t')) {
+                        chars.next();
+                    }
+                    match chars.peek() {
+                        Some('\r') | Some('\n') => {
+                            let b = chars.next();
+                            if b == Some('\r') && chars.peek() == Some(&'\n') {
+                                chars.next();
+                            }
+                            breaks += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if breaks == 1 {
+                    out.push(' ');
+                } else {
+                    out.extend(std::iter::repeat_n('\n', breaks - 1));
+                }
+            }
+            '\'' if !double && chars.peek() == Some(&'\'') => {
+                chars.next();
+                out.push_str(&pending_space);
+                pending_space.clear();
+                out.push('\'');
+            }
+            '\\' if double => {
+                out.push_str(&pending_space);
+                pending_space.clear();
+                decode_escape(&mut chars, &mut out);
+            }
+            _ => {
+                out.push_str(&pending_space);
+                pending_space.clear();
+                out.push(c);
+            }
+        }
+    }
+    out.push_str(&pending_space);
+    out.push(quote);
+    out
+}
+
+/// Decode one double-quoted escape after its backslash. An escaped line break joins the lines
+/// (dropping the next line's indentation); an unknown or malformed escape is kept as written.
+fn decode_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut String) {
+    let Some(c) = chars.next() else {
+        out.push('\\');
+        return;
+    };
+    let simple = match c {
+        '0' => Some('\0'),
+        'a' => Some('\u{7}'),
+        'b' => Some('\u{8}'),
+        't' | '\t' => Some('\t'),
+        'n' => Some('\n'),
+        'v' => Some('\u{b}'),
+        'f' => Some('\u{c}'),
+        'r' => Some('\r'),
+        'e' => Some('\u{1b}'),
+        ' ' => Some(' '),
+        '"' => Some('"'),
+        '/' => Some('/'),
+        '\\' => Some('\\'),
+        'N' => Some('\u{85}'),
+        '_' => Some('\u{a0}'),
+        'L' => Some('\u{2028}'),
+        'P' => Some('\u{2029}'),
+        _ => None,
+    };
+    if let Some(decoded) = simple {
+        out.push(decoded);
+        return;
+    }
+    let digits = match c {
+        'x' => 2,
+        'u' => 4,
+        'U' => 8,
+        '\r' | '\n' => {
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            while matches!(chars.peek(), Some(' ' | '\t')) {
+                chars.next();
+            }
+            return;
+        }
+        _ => {
+            out.push('\\');
+            out.push(c);
+            return;
+        }
+    };
+    let hex: String = (0..digits)
+        .map_while(|_| chars.next_if(char::is_ascii_hexdigit))
+        .collect();
+    match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+        Some(decoded) if hex.len() == digits => out.push(decoded),
+        _ => {
+            out.push('\\');
+            out.push(c);
+            out.push_str(&hex);
+        }
+    }
+}
 
 fn is_semantic(node_type: &str) -> bool {
     SEMANTIC_TYPES.contains(&node_type)
@@ -289,7 +424,9 @@ fn node_to_cst(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
         .map(|child| node_to_cst(child, source))
         .collect();
 
-    let text = if !had_named_children {
+    let text = if WHOLE_TEXT_SCALARS.contains(&node.kind()) {
+        Some(quoted_value(node.utf8_text(source).unwrap_or("")))
+    } else if !had_named_children {
         Some(node.utf8_text(source).unwrap_or("").to_owned())
     } else {
         None
@@ -485,11 +622,14 @@ mod tests {
     #[test]
     fn quoted_scalars_with_escapes_keep_their_whole_text() {
         // #8: the escape used to become the whole label, so the text around it was lost.
+        // The label is the scalar's decoded value.
         for (source, label) in [
-            ("k: \"a\\nb\"\n", "a\\nb"),
-            ("k: \"a\\/b\"\n", "a\\/b"),
-            ("k: \"\\tlead and trail\\t\"\n", "\\tlead and trail\\t"),
-            ("k: 'it''s'\n", "it''s"),
+            ("k: \"a\\nb\"\n", "a\nb"),
+            ("k: \"a\\/b\"\n", "a/b"),
+            ("k: \"\\tlead and trail\\t\"\n", "\tlead and trail\t"),
+            ("k: \"\\x41\\u00e9\\U0001F980\"\n", "A\u{e9}\u{1f980}"),
+            ("k: \"say \\\"hi\\\"\"\n", "say \"hi\""),
+            ("k: 'it''s'\n", "it's"),
         ] {
             assert_eq!(value_scalar(source).0, label, "{source:?}");
         }
@@ -501,6 +641,59 @@ mod tests {
         let (_, old) = value_scalar("k: 'it''s'\n");
         let (_, new) = value_scalar("k: 'it''z'\n");
         assert_ne!(old, new);
+    }
+
+    #[test]
+    fn spellings_of_one_quoted_value_are_equal() {
+        // YAML Test Suite DE56: a re-emission folds the line break and drops the literal
+        // whitespace around it; the escaped tab stays. Both sides are one value.
+        for (spelled, canonical, value) in [
+            (
+                "\"1 trailing\\t\n    tab\"\n",
+                "\"1 trailing\\t tab\"\n",
+                "1 trailing\t tab",
+            ),
+            (
+                "\"2 trailing\\t  \n    tab\"\n",
+                "\"2 trailing\\t tab\"\n",
+                "2 trailing\t tab",
+            ),
+            ("k: \"a\n\n  b\"\n", "k: \"a\\nb\"\n", "a\nb"),
+            ("k: \"a\\\n   b\"\n", "k: \"ab\"\n", "ab"),
+            ("k: 'a\n  b'\n", "k: 'a b'\n", "a b"),
+            ("k: \"\\x41\"\n", "k: \"A\"\n", "A"),
+        ] {
+            let (label, hash) = value_scalar(spelled);
+            assert_eq!(label, value, "{spelled:?}");
+            assert_eq!(
+                (label, hash),
+                value_scalar(canonical),
+                "{spelled:?} vs {canonical:?}"
+            );
+        }
+        // Quote style is still a different scalar node, and a real edit still differs.
+        assert_ne!(
+            value_scalar("k: \"a b\"\n").1,
+            value_scalar("k: \"a  b\"\n").1
+        );
+        assert_ne!(
+            value_scalar("k: \"a\\tb\"\n").1,
+            value_scalar("k: \"a b\"\n").1
+        );
+    }
+
+    #[test]
+    fn malformed_escapes_are_kept_as_written() {
+        // The grammar rejects most of these before they reach a scalar; the decoder must
+        // still never drop or invent text if one does.
+        for (raw, value) in [
+            ("\"a\\qb\"", "\"a\\qb\""),
+            ("\"\\x4\"", "\"\\x4\""),
+            ("\"\\uD800\"", "\"\\uD800\""),
+            ("\"end\\\"", "\"end\\\""),
+        ] {
+            assert_eq!(quoted_value(raw), value, "{raw:?}");
+        }
     }
 
     #[test]
