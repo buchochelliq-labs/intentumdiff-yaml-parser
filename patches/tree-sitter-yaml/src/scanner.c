@@ -177,7 +177,12 @@ static unsigned serialize(Scanner *scanner, char *buffer) {
     int16_t *typ_itr = scanner->ind_typ_stk.contents + 1;
     int16_t *typ_end = scanner->ind_typ_stk.contents + scanner->ind_typ_stk.size;
     int16_t *len_itr = scanner->ind_len_stk.contents + 1;
-    for (; typ_itr != typ_end && size < TREE_SITTER_SERIALIZATION_BUFFER_SIZE; ++typ_itr, ++len_itr) {
+    // IntentumDiff patch: each entry writes 2 * sizeof(int16_t) bytes, so check that the whole
+    // entry fits. The upstream `size < BUFFER_SIZE` test let the last entry run past the
+    // 1024-byte buffer once the indent stack exceeded ~253 levels (an out-of-bounds write that
+    // tree-sitter then aborts on). Deeper levels are now truncated from the saved state.
+    for (; typ_itr != typ_end && size + 2 * sizeof(int16_t) <= TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
+         ++typ_itr, ++len_itr) {
         *(int16_t *)&buffer[size] = *typ_itr;
         size += sizeof(int16_t);
         *(int16_t *)&buffer[size] = *len_itr;

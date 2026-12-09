@@ -444,6 +444,77 @@ fn node_to_cst(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
     }
 }
 
+/// Deepest tree-sitter tree the recursive CST conversion will walk. Some inputs nest one
+/// level per character or line (`[[[[`, `((((`), and a few thousand levels overflow the
+/// stack, which in the Wasm sandbox is a trap rather than an error. Real files nest far less.
+const MAX_TREE_DEPTH: usize = 256;
+
+/// Deepest JSON nesting the host reads back from a plugin (serde_json's default recursion
+/// limit). A deeper tree is reported as an error envelope instead of output the host rejects.
+const MAX_OUTPUT_JSON_DEPTH: usize = 128;
+
+fn error_envelope(message: &str) -> String {
+    serde_json::json!({ "error": message }).to_string()
+}
+
+/// Depth of the tree-sitter tree, measured without recursion.
+fn tree_depth(root: tree_sitter::Node<'_>) -> usize {
+    let mut cursor = root.walk();
+    let (mut depth, mut max) = (1usize, 1usize);
+    loop {
+        if cursor.goto_first_child() {
+            depth += 1;
+            max = max.max(depth);
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return max;
+            }
+            depth -= 1;
+        }
+    }
+}
+
+/// Nesting depth of serialised JSON (strings skipped).
+fn json_depth(text: &str) -> usize {
+    let (mut depth, mut max, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+    for byte in text.bytes() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'[' | b'{' => {
+                    depth += 1;
+                    max = max.max(depth);
+                }
+                b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    max
+}
+
+fn bounded_output(json: String) -> String {
+    let depth = json_depth(&json);
+    if depth > MAX_OUTPUT_JSON_DEPTH {
+        return error_envelope(&format!(
+            "YAML semantic tree nests {depth} JSON levels deep (limit {MAX_OUTPUT_JSON_DEPTH})"
+        ));
+    }
+    json
+}
+
 fn parse_source(source: &str) -> Result<CstNode, String> {
     let mut parser = tree_sitter::Parser::new();
     let lang = tree_sitter_yaml::LANGUAGE.into();
@@ -453,13 +524,17 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| "Parse failed".to_string())?;
+    let depth = tree_depth(tree.root_node());
+    if depth > MAX_TREE_DEPTH {
+        return Err(format!("YAML syntax tree nests {depth} levels deep (limit {MAX_TREE_DEPTH})"));
+    }
     Ok(node_to_cst(tree.root_node(), source.as_bytes()))
 }
 
 fn process_impl(source: &str) -> String {
     let root: CstNode = match parse_source(source) {
         Ok(n) => n,
-        Err(e) => return format!(r#"{{"error":"{}"}}"#, e),
+        Err(e) => return error_envelope(&e),
     };
     let mut memo: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
     let sem = match convert(&root, "0", None, &mut memo) {
@@ -467,7 +542,7 @@ fn process_impl(source: &str) -> String {
         None => return r#"{"error":"Empty semantic tree"}"#.to_string(),
     };
     match serde_json::to_string(&sem) {
-        Ok(s) => s,
+        Ok(s) => bounded_output(s),
         Err(e) => format!(r#"{{"error":"Serialisation error: {}"}}"#, e),
     }
 }
@@ -521,6 +596,33 @@ export!(YamlParser);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compliance_process(source: &str) -> String {
+        YamlParser::process(source.to_string(), "yaml".to_string(), String::new())
+    }
+
+    fn compliance_detect(filename: &str, content: &str) -> String {
+        YamlParser::detect_language(filename.to_string(), content.to_string())
+    }
+
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: compliance_process,
+        detect_fn: compliance_detect,
+        detect_cases: [
+            ("data.yaml", "", "yaml"),
+            ("example.yml", "", "yaml"),
+            ("example.yaml", "", "yaml"),
+            ("notes.unrecognised-extension", "", ""),
+        ],
+        grammar_id: "yaml",
+        language_ids: ["yaml"],
+        samples: [
+            &YamlParser::example("yaml".to_string()).old,
+            &YamlParser::example("yaml".to_string()).new,
+        ],
+        exported_grammar_id: YamlParser::grammar_id,
+        exported_language_ids: YamlParser::language_ids,
+    }
     use crate::exports::intentdiff::plugin::parser::Guest;
     use intentumdiff_plugin_sdk::testing as t;
 
@@ -820,5 +922,39 @@ mod tests {
     #[test]
     fn comment_only_document_matches_empty_document() {
         assert_eq!(projection(""), projection("# only a comment\n"));
+    }
+}
+
+#[cfg(test)]
+mod depth_limit_tests {
+    use super::*;
+
+    fn error_of(out: &str) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(out).expect("valid JSON");
+        v.get("error").and_then(|e| e.as_str()).map(str::to_string)
+    }
+
+    #[test]
+    fn deeply_nested_input_is_an_error_not_a_stack_overflow() {
+        for input in ["[".repeat(5_000), "(".repeat(5_000), "{".repeat(5_000), "- ".repeat(5_000), "x\n".repeat(5_000)] {
+            let out = process_impl(&input);
+            serde_json::from_str::<serde_json::Value>(&out).expect("valid JSON");
+        }
+        let balanced = format!("{}{}", "[".repeat(5_000), "]".repeat(5_000));
+        let message = error_of(&process_impl(&balanced)).expect("error envelope");
+        assert!(message.contains("nests"), "{message}");
+    }
+
+    #[test]
+    fn output_the_host_cannot_read_is_an_error_envelope() {
+        let input = format!("{}{}", "[{".repeat(128), "}]".repeat(128));
+        let out = process_impl(&input);
+        assert!(json_depth(&out) <= MAX_OUTPUT_JSON_DEPTH, "depth {}", json_depth(&out));
+    }
+
+    #[test]
+    fn json_depth_skips_strings() {
+        assert_eq!(json_depth(r#"{"a":["[[[{"]}"#), 2);
+        assert_eq!(json_depth(r#"{"a":"\"[["}"#), 1);
     }
 }
