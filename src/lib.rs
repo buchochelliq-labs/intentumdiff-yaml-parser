@@ -515,23 +515,11 @@ fn bounded_output(json: String) -> String {
     json
 }
 
-/// Where recovery skipped or invented text, as an ERROR node: the first one in the file.
-fn first_syntax_error(node: tree_sitter::Node<'_>) -> Option<SemanticNode> {
+/// Where recovery first skipped or invented text. A tree with text missing from it must not look
+/// like a full reading, so the file is reported as a parse failure.
+fn first_syntax_error(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Point> {
     if node.is_error() || node.is_missing() {
-        let (start, end) = (node.start_position(), node.end_position());
-        return Some(
-            SemanticNodeBuilder::new(
-                "0.0",
-                "ERROR",
-                "unparsed YAML",
-                start.row as u32,
-                start.column as u32,
-                end.row as u32,
-                end.column as u32,
-                "",
-            )
-            .build(),
-        );
+        return Some(node.start_position());
     }
     if !node.has_error() {
         return None;
@@ -541,17 +529,7 @@ fn first_syntax_error(node: tree_sitter::Node<'_>) -> Option<SemanticNode> {
     children.into_iter().find_map(first_syntax_error)
 }
 
-/// The tree of a file that could not be read in full: only its ERROR node. The host then uses
-/// its explicit source fallback, instead of comparing a tree with text missing from it.
-fn unreadable(error: SemanticNode, source: &str) -> SemanticNode {
-    let end_line = source.matches('\n').count() as u32;
-    let end_col = source.rsplit('\n').next().map_or(0, str::len) as u32;
-    SemanticNodeBuilder::new("0", "stream", "stream", 0, 0, end_line, end_col, "")
-        .children(vec![error])
-        .build()
-}
-
-fn parse_source(source: &str) -> Result<Result<CstNode, SemanticNode>, String> {
+fn parse_source(source: &str) -> Result<CstNode, String> {
     let mut parser = tree_sitter::Parser::new();
     let lang = tree_sitter_yaml::LANGUAGE.into();
     parser
@@ -564,16 +542,15 @@ fn parse_source(source: &str) -> Result<Result<CstNode, SemanticNode>, String> {
     if depth > MAX_TREE_DEPTH {
         return Err(format!("YAML syntax tree nests {depth} levels deep (limit {MAX_TREE_DEPTH})"));
     }
-    if let Some(error) = first_syntax_error(tree.root_node()) {
-        return Ok(Err(unreadable(error, source)));
+    if let Some(at) = first_syntax_error(tree.root_node()) {
+        return Err(format!("Invalid YAML near line {}", at.row + 1));
     }
-    Ok(Ok(node_to_cst(tree.root_node(), source.as_bytes())))
+    Ok(node_to_cst(tree.root_node(), source.as_bytes()))
 }
 
 fn process_impl(source: &str) -> String {
     let root: CstNode = match parse_source(source) {
-        Ok(Ok(n)) => n,
-        Ok(Err(unreadable)) => return serde_json::to_string(&unreadable).unwrap_or_default(),
+        Ok(n) => n,
         Err(e) => return error_envelope(&e),
     };
     let mut memo: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
@@ -857,9 +834,7 @@ mod tests {
         let payload = format!("{}suffix", "é🦀".repeat(4200));
         for quote in ["", "\"", "'"] {
             let source = format!("value: {quote}{payload}{quote}\n");
-            let Ok(root) = parse_source(&source).unwrap() else {
-                panic!("valid YAML")
-            };
+            let root = parse_source(&source).unwrap();
             fn find<'a>(node: &'a CstNode, payload: &str) -> Option<&'a CstNode> {
                 if node
                     .text
@@ -1004,8 +979,8 @@ mod depth_limit_tests {
     #[test]
     fn input_with_skipped_text_reaches_the_host_as_a_parse_error() {
         let reads = |source: &str| {
-            let root: SemanticNode = serde_json::from_str(&process_impl(source)).unwrap();
-            !root.children.iter().any(|child| child.node_type == "ERROR")
+            let output: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
+            output.get("error").is_none()
         };
         for invalid in ["this\n is\n  invalid: x\n", "a: [1\nb: 2\n", "a: 1\n b: 2\n", "a: 1\n\tb: 2\n"] {
             assert!(!reads(invalid), "{invalid:?}");
