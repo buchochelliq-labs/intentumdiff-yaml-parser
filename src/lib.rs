@@ -515,6 +515,20 @@ fn bounded_output(json: String) -> String {
     json
 }
 
+/// Where recovery first skipped or invented text. A tree with text missing from it must not look
+/// like a full reading, so the file is reported as a parse failure.
+fn first_syntax_error(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Point> {
+    if node.is_error() || node.is_missing() {
+        return Some(node.start_position());
+    }
+    if !node.has_error() {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let children: Vec<_> = node.children(&mut cursor).collect();
+    children.into_iter().find_map(first_syntax_error)
+}
+
 fn parse_source(source: &str) -> Result<CstNode, String> {
     let mut parser = tree_sitter::Parser::new();
     let lang = tree_sitter_yaml::LANGUAGE.into();
@@ -527,6 +541,9 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
     let depth = tree_depth(tree.root_node());
     if depth > MAX_TREE_DEPTH {
         return Err(format!("YAML syntax tree nests {depth} levels deep (limit {MAX_TREE_DEPTH})"));
+    }
+    if let Some(at) = first_syntax_error(tree.root_node()) {
+        return Err(format!("Invalid YAML near line {}", at.row + 1));
     }
     Ok(node_to_cst(tree.root_node(), source.as_bytes()))
 }
@@ -956,5 +973,20 @@ mod depth_limit_tests {
     fn json_depth_skips_strings() {
         assert_eq!(json_depth(r#"{"a":["[[[{"]}"#), 2);
         assert_eq!(json_depth(r#"{"a":"\"[["}"#), 1);
+    }
+
+    /// core#383: a tree with text missing from it must not look like a full reading.
+    #[test]
+    fn input_with_skipped_text_reaches_the_host_as_a_parse_error() {
+        let reads = |source: &str| {
+            let output: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
+            output.get("error").is_none()
+        };
+        for invalid in ["this\n is\n  invalid: x\n", "a: [1\nb: 2\n", "a: 1\n b: 2\n", "a: 1\n\tb: 2\n"] {
+            assert!(!reads(invalid), "{invalid:?}");
+        }
+        for valid in ["a: 1\nb: [2, 3]\n", "# note\na: |\n  text\n", "a: {{ x }}\n", "- a\n- b: 'c'\n"] {
+            assert!(reads(valid), "{valid:?}");
+        }
     }
 }
