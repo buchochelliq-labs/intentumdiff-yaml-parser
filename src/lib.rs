@@ -78,8 +78,71 @@ const SEMANTIC_TYPES: &[&str] = &[
     "anchor",
 ];
 
-/// Quoted scalars, kept as one leaf whose text is the scalar's value (see `quoted_value`).
-const WHOLE_TEXT_SCALARS: &[&str] = &["double_quote_scalar", "single_quote_scalar"];
+/// Scalars kept as one leaf whose text is the scalar's value (see `quoted_value` and
+/// `block_scalar_text`).
+const WHOLE_TEXT_SCALARS: &[&str] = &["double_quote_scalar", "single_quote_scalar", "block_scalar"];
+
+/// Nodes that hold other nodes. An empty one has no text of its own: what lies between its
+/// markers is layout and comments.
+const CONTAINERS: &[&str] = &["stream", "document", "block_node", "flow_mapping", "flow_sequence"];
+
+/// A block scalar as its style and indicators (`|2-`), then its lines without the indentation
+/// that YAML takes off. A comment or spaces after the indicators are not part of the value
+/// (YAML 1.2, 8.1.1), and a comment there must not hide the lines below it (core issue #401).
+///
+/// With an explicit indentation number, how much YAML takes off depends on the parent, so the
+/// lines are kept as written.
+fn block_scalar_text(raw: &str) -> String {
+    let (header, body) = raw.split_once('\n').unwrap_or((raw, ""));
+    let header = header.split_whitespace().next().unwrap_or("");
+    let mut lines: Vec<&str> = body.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).collect();
+    let content = lines.iter().any(|line| !line.trim_start_matches(' ').is_empty());
+    let indent = if header.contains(|c: char| c.is_ascii_digit()) {
+        0
+    } else {
+        let first = lines.iter().find(|line| !line.trim_start_matches(' ').is_empty());
+        first.map_or(0, |line| line.len() - line.trim_start_matches(' ').len())
+    };
+    // Without `+`, YAML drops the blank lines at the end.
+    while !header.contains('+')
+        && lines.last().is_some_and(|line| line.trim_start_matches(' ').is_empty() && (!content || line.len() <= indent))
+    {
+        lines.pop();
+    }
+    let mut out = header.to_owned();
+    for line in lines {
+        out.push('\n');
+        let spaces = line.len() - line.trim_start_matches(' ').len();
+        out.push_str(&line[spaces.min(indent)..]);
+    }
+    out
+}
+
+/// A plain scalar's value: line breaks fold as in a quoted scalar (YAML 1.2, 7.3.3).
+fn plain_value(raw: &str) -> String {
+    if !raw.contains('\n') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut breaks = 0;
+    // Only spaces and tabs are layout. A no-break space at a line's end is part of the value.
+    for (index, line) in raw.lines().map(|line| line.trim_matches([' ', '\t'])).enumerate() {
+        if index > 0 {
+            breaks += 1;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        match breaks {
+            0 => {}
+            1 => out.push(' '),
+            _ => out.extend(std::iter::repeat_n('\n', breaks - 1)),
+        }
+        breaks = 0;
+        out.push_str(line);
+    }
+    out
+}
 
 /// The value of a quoted scalar per YAML 1.2 (7.3.1, 7.3.2, 6.5), re-wrapped in its quote
 /// character so `strip_quotes` yields exactly the value.
@@ -424,12 +487,14 @@ fn node_to_cst(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
         .map(|child| node_to_cst(child, source))
         .collect();
 
-    let text = if WHOLE_TEXT_SCALARS.contains(&node.kind()) {
-        Some(quoted_value(node.utf8_text(source).unwrap_or("")))
-    } else if !had_named_children {
-        Some(node.utf8_text(source).unwrap_or("").to_owned())
-    } else {
-        None
+    let raw = || node.utf8_text(source).unwrap_or("");
+    let text = match node.kind() {
+        "block_scalar" => Some(block_scalar_text(raw())),
+        kind if WHOLE_TEXT_SCALARS.contains(&kind) => Some(quoted_value(raw())),
+        _ if had_named_children => None,
+        kind if CONTAINERS.contains(&kind) => Some(String::new()),
+        "string_scalar" | "plain_scalar" => Some(plain_value(raw())),
+        _ => Some(raw().to_owned()),
     };
 
     CstNode {
@@ -987,6 +1052,60 @@ mod depth_limit_tests {
         }
         for valid in ["a: 1\nb: [2, 3]\n", "# note\na: |\n  text\n", "a: {{ x }}\n", "- a\n- b: 'c'\n"] {
             assert!(reads(valid), "{valid:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod scalar_text_tests {
+    use super::*;
+    use crate::exports::intentdiff::plugin::parser::Guest;
+
+    fn root_hash(source: &str) -> String {
+        let tree: serde_json::Value =
+            serde_json::from_str(&YamlParser::process(source.into(), "yaml".into(), String::new())).unwrap();
+        assert!(tree.get("error").is_none(), "{source}: {tree}");
+        tree["structural_hash"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn layout_and_comments_around_a_value_do_not_change_the_hash() {
+        for (old, new) in [
+            ("run: |\n  make clean\n", "run: |  \n  make clean\n"),
+            ("run: |\n  make clean\n", "run: | # note\n  make clean\n"),
+            ("run: >-\n  a\n\n  b\n", "run: >- # note\n    a\n\n    b\n"),
+            ("run: |\n  a\n    b\n", "run: |\n      a\n        b\n"),
+            ("run: |\n  a\n", "run: |\r\n  a\r\n"),
+            ("a: >\n \n  \nb: 1\n", "a: >\nb: 1\n"),
+            ("a: |\n  x\n\nb: 1\n", "a: |\n  x\nb: 1\n"),
+            ("a: b\n  c\n", "a: b c\n"),
+            ("a: b  \n  c\n", "a: b\n     c\n"),
+            ("a: {}\n", "a: { }\n"),
+            ("a: []\n", "a: [ ]\n"),
+            ("---\n...\n", "---\n\n# note\n...\n"),
+        ] {
+            assert_eq!(root_hash(old), root_hash(new), "{old:?} {new:?}");
+        }
+    }
+
+    #[test]
+    fn a_changed_value_changes_the_hash() {
+        for (old, new) in [
+            // A comment after the marker must not hide the text (core issue #401).
+            ("run: | # note\n  make clean\n", "run: | # note\n  make all\n"),
+            ("run: |\n  a # b\n", "run: |\n  a # c\n"),
+            ("run: |\n  a\n  b\n", "run: |\n  a\n    b\n"),
+            ("run: |\n  a\n  b\n", "run: |\n  a\n\n  b\n"),
+            ("run: |\n  a\n  b\n", "run: >\n  a\n  b\n"),
+            ("run: |\n  a\n", "run: |-\n  a\n"),
+            ("- |1\n   a\n", "- |2 # note\n   a\n"),
+            ("a: b\n\n  c\n", "a: b c\n"),
+            ("a: b\n  c\n", "a: b\n  d\n"),
+            ("a: b\u{a0}\n  c\n", "a: b\n  c\n"),
+            ("a: b\n  \u{3000}c\n", "a: b\n  c\n"),
+            ("a: {}\n", "a: []\n"),
+        ] {
+            assert_ne!(root_hash(old), root_hash(new), "{old:?} {new:?}");
         }
     }
 }
