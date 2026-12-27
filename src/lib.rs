@@ -125,7 +125,8 @@ fn plain_value(raw: &str) -> String {
     }
     let mut out = String::with_capacity(raw.len());
     let mut breaks = 0;
-    for (index, line) in raw.lines().map(str::trim).enumerate() {
+    // Only spaces and tabs are layout. A no-break space at a line's end is part of the value.
+    for (index, line) in raw.lines().map(|line| line.trim_matches([' ', '\t'])).enumerate() {
         if index > 0 {
             breaks += 1;
         }
@@ -1100,6 +1101,8 @@ mod scalar_text_tests {
             ("- |1\n   a\n", "- |2 # note\n   a\n"),
             ("a: b\n\n  c\n", "a: b c\n"),
             ("a: b\n  c\n", "a: b\n  d\n"),
+            ("a: b\u{a0}\n  c\n", "a: b\n  c\n"),
+            ("a: b\n  \u{3000}c\n", "a: b\n  c\n"),
             ("a: {}\n", "a: []\n"),
         ] {
             assert_ne!(root_hash(old), root_hash(new), "{old:?} {new:?}");
